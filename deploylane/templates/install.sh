@@ -45,9 +45,10 @@ if [ "${STRATEGY}" = "bluegreen" ]; then
 
   # ── sudoers ───────────────────────────────────────────────────────────────
   SUDOERS_FILE="${SUDOERS_DIR}/nginx-bg-switch-${APP_NAME}"
-  cp "${DEPLOY_DIR}/.deploylane/sudoers/nginx-bg-switch" "${SUDOERS_FILE}"
-  chmod 440 "${SUDOERS_FILE}"
-  visudo -cf "${SUDOERS_FILE}" || die "sudoers syntax error: ${SUDOERS_FILE}"
+  SUDOERS_SRC="${DEPLOY_DIR}/.deploylane/sudoers/nginx-bg-switch"
+  # Validate first: a broken file inside sudoers.d can lock sudo for everyone.
+  visudo -cf "${SUDOERS_SRC}" || die "sudoers syntax error: ${SUDOERS_SRC} (nothing installed)"
+  install -m 440 -o root -g root "${SUDOERS_SRC}" "${SUDOERS_FILE}"
   ok "sudoers: ${SUDOERS_FILE}"
 
   # ── nginx reload ──────────────────────────────────────────────────────────

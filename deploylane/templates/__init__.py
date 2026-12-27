@@ -45,7 +45,8 @@ def render_compose(strategy: str, ctx: Dict[str, str]) -> str:
 def render_gitlab_ci(ctx: Dict[str, Any], targets: Dict[str, Any], strategy_top: str = "plain") -> str:
     """Generate .gitlab-ci.yml from deploy.yml targets.
 
-    - One deploy job per target.
+    - One deploy job per target, each using its own {TARGET}_HOST / _USER /
+      _SSH_KEY / _DEPLOY_DIR variables.
     - prod/production target → rules: main branch + resource_group.
     - Other targets → rules: MR event.
     - Bluegreen targets → deploy.sh prepare + auto-switch.
@@ -58,17 +59,6 @@ def render_gitlab_ci(ctx: Dict[str, Any], targets: Dict[str, Any], strategy_top:
         "",
         "variables:",
         '  DOCKER_BUILDKIT: "1"',
-        "",
-        ".ssh_setup: &ssh_setup",
-        "  - set -euo pipefail",
-        '  - test -n "$PROD_HOST" || (echo "missing PROD_HOST" && exit 1)',
-        '  - test -n "$PROD_SSH_KEY" || (echo "missing PROD_SSH_KEY" && exit 1)',
-        "  - apk add --no-cache openssh-client",
-        "  - mkdir -p ~/.ssh",
-        "  - (umask 077; printf '%s' \"$PROD_SSH_KEY\" | base64 -d > ~/.ssh/id_ed25519)",
-        "  - chmod 600 ~/.ssh/id_ed25519",
-        "  - ssh-keygen -y -f ~/.ssh/id_ed25519 >/dev/null",
-        '  - ssh-keyscan -T 10 -H "$PROD_HOST" >> ~/.ssh/known_hosts',
         "",
         "build:",
         "  stage: build",
@@ -117,18 +107,21 @@ def render_gitlab_ci(ctx: Dict[str, Any], targets: Dict[str, Any], strategy_top:
         t_upper = t_name.upper()
         is_primary = t_name in ("prod", "production")
         deploy_dir_var = f"${t_upper}_DEPLOY_DIR"
+        host_var = f"${t_upper}_HOST"
+        user_var = f"${t_upper}_USER"
+        key_var = f"${t_upper}_SSH_KEY"
         env_name = "production" if is_primary else t_name
 
         deploy_script = (
-            f'      ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes "$PROD_USER@$PROD_HOST" \\\n'
+            f'      ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes "{user_var}@{host_var}" \\\n'
             f'      "set -euo pipefail; DEPLOY_DIR=\'{deploy_dir_var}\'; \\\n'
-            f'       cd \\"$DEPLOY_DIR\\"; \\\n'
+            f'       cd \\"\\$DEPLOY_DIR\\"; \\\n'
             f"       test -f ./deploy.sh || (echo 'deploy.sh missing' && exit 1); \\\n"
             f"       chmod +x ./deploy.sh; \\\n"
-            f'       ./deploy.sh prepare \\"$DEPLOY_DIR\\" \'$TAG\' \'$REGISTRY_USER\' \'$REGISTRY_PASS\''
+            f'       ./deploy.sh prepare \\"\\$DEPLOY_DIR\\" \'$TAG\' \'$REGISTRY_USER\' \'$REGISTRY_PASS\''
         )
         if t_strategy == "bluegreen" and is_primary:
-            deploy_script += '; \\\n       ./deploy.sh auto-switch \\"$DEPLOY_DIR\\"'
+            deploy_script += '; \\\n       ./deploy.sh auto-switch \\"\\$DEPLOY_DIR\\"'
         deploy_script += '"'
 
         lines += [
@@ -146,10 +139,18 @@ def render_gitlab_ci(ctx: Dict[str, Any], targets: Dict[str, Any], strategy_top:
             f"    name: {env_name}",
             f"    url: \"\"  # fill in: https://your-domain.com",
             "  before_script:",
-            "    - *ssh_setup",
+            "    - set -euo pipefail",
+            f'    - test -n "{host_var}" || (echo "missing {t_upper}_HOST" && exit 1)',
+            f'    - test -n "{key_var}" || (echo "missing {t_upper}_SSH_KEY" && exit 1)',
+            "    - apk add --no-cache openssh-client",
+            "    - mkdir -p ~/.ssh",
+            f"    - (umask 077; printf '%s' \"{key_var}\" | base64 -d > ~/.ssh/id_ed25519)",
+            "    - chmod 600 ~/.ssh/id_ed25519",
+            "    - ssh-keygen -y -f ~/.ssh/id_ed25519 >/dev/null",
+            f'    - ssh-keyscan -T 10 -H "{host_var}" >> ~/.ssh/known_hosts',
             "  script:",
             "    - set -euo pipefail",
-            f'    - test -n "$PROD_USER" || (echo "missing PROD_USER" && exit 1)',
+            f'    - test -n "{user_var}" || (echo "missing {t_upper}_USER" && exit 1)',
             f'    - test -n "{deploy_dir_var}" || (echo "missing {t_upper}_DEPLOY_DIR" && exit 1)',
             f'    - test -n "$REGISTRY_USER" || (echo "missing REGISTRY_USER" && exit 1)',
             f'    - test -n "$REGISTRY_PASS" || (echo "missing REGISTRY_PASS" && exit 1)',

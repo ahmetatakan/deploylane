@@ -30,13 +30,22 @@ compose_project() {
 compose() {
   local project
   project="$(compose_project)"
-  docker compose --project-directory "$DEPLOY_DIR" -p "$project" --env-file "$(env_file)" "$@"
+  docker compose --project-directory "$DEPLOY_DIR" -p "$project" --env-file "$(env_file)" \
+    -f "$DEPLOY_DIR/$(compose_file_name)" "$@"
 }
 
 get_env_val() {
   # usage: get_env_val KEY FILE
   local k="$1" f="$2"
   grep -E "^${k}=" "$f" 2>/dev/null | tail -n1 | cut -d= -f2- || true
+}
+
+compose_file_name() {
+  # Server-side compose filename: DLANE_COMPOSE_FILE in .env (deploy.yml compose_file),
+  # default docker-compose.yml.
+  local n
+  n="$(get_env_val DLANE_COMPOSE_FILE "$(env_file)")"
+  echo "${n:-docker-compose.yml}"
 }
 
 ensure_newline_eof() {
@@ -165,7 +174,7 @@ case "$CMD" in
     [[ "$TAG" =~ ^sha-[0-9a-f]{40}$ ]] || die "invalid TAG format: $TAG (expected sha-<40hex>)"
 
     cd "$DEPLOY_DIR" || die "cannot cd $DEPLOY_DIR"
-    test -f docker-compose.yml || die "docker-compose.yml not found in $(pwd)"
+    test -f "$(compose_file_name)" || die "$(compose_file_name) not found in $(pwd)"
 
     ENV="$(env_file)"
     touch "$ENV"
@@ -234,6 +243,8 @@ case "$CMD" in
       # Deterministic defaults if not set:
       [ -n "${PLAIN_SERVICE:-}" ] || PLAIN_SERVICE="$APP_NAME"
       [ -n "${PLAIN_TAG_KEY:-}" ] || PLAIN_TAG_KEY="$(upper "$APP_NAME")_TAG"
+      # APP_PORT is the host port published by the generated plain compose file
+      [ -n "${PLAIN_PORT:-}" ] || PLAIN_PORT="$(get_env_val APP_PORT "$ENV")"
       [ -n "${PLAIN_PORT:-}" ] || PLAIN_PORT="3000"
 
       set_env_kv "$PLAIN_TAG_KEY" "$TAG" "$ENV"
@@ -389,7 +400,10 @@ case "$CMD" in
 
     "$0" switch "$DEPLOY_DIR" "$TARGET"
 
-    do_healthcheck "$PORT" "$ENV"; ok=$?
+    # ok=1 means healthy. Must not let `set -e` abort here: a failed check
+    # has to reach the rollback below.
+    ok=1
+    do_healthcheck "$PORT" "$ENV" || ok=0
 
     HOST="$(get_env_val HEALTH_HOST "$ENV")"
 

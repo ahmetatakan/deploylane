@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from .bundle import hash_matches
+
 
 _STATE_DIR = ".state"
 
@@ -15,10 +17,10 @@ def state_path(base: Path, target: str) -> Path:
 
 
 def file_hash(path: Path) -> Optional[str]:
-    """Short SHA-256 of file content. None if file missing."""
+    """SHA-256 of file content. None if file missing."""
     if not path.exists():
         return None
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def read_state(base: Path, target: str) -> Optional[dict]:
@@ -43,6 +45,7 @@ def write_state(
     deploy_script: str = "",
     server_env: Optional[Dict[str, str]] = None,
     direction: str = "push",
+    revision: str = "",
 ) -> None:
     """Write state after a pull or push.
 
@@ -52,6 +55,10 @@ def write_state(
       deploy_script — server-side deploy script filename
       server_env    — relevant keys read from server .env (ACTIVE_COLOR, tags, etc.)
       direction     — "push" or "pull"
+      revision      — content-addressed revision id now on the server (push only)
+
+    `file_hashes` must describe what is on the server after the sync, keyed by
+    server-side filename. It is the base of the three-way check in push.
     """
     state_dir = base / _STATE_DIR
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -67,6 +74,8 @@ def write_state(
         "deploy_script": deploy_script,
         "files": file_hashes,
     }
+    if revision:
+        data["revision"] = revision
     if server_env:
         data["server_env"] = server_env
     state_path(base, target).write_text(
@@ -100,7 +109,7 @@ def changed_since_state(
     return [
         fname
         for fname, current_hash in current_hashes.items()
-        if current_hash != state_files.get(fname)
+        if not hash_matches(current_hash, state_files.get(fname))
     ]
 
 

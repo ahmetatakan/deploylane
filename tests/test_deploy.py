@@ -208,3 +208,106 @@ def test_push_unknown_project_returns_error(tmp_path):
 
     assert not ok
     assert "doesnotexist" in err or "not found" in err.lower()
+
+
+# ─── three-way push: plan first, write only when clean ───────────────────────
+
+from deploylane.bundle import sha256_text
+from deploylane.deploystate import read_state
+from deploylane.revisions import list_revisions
+
+EDITED_COMPOSE = "services:\n  app:\n    image: myapp:edited\n"
+
+
+def _edit_local_compose(tmp_path: Path) -> Path:
+    proj = tmp_path / "myapp" / ".deploylane"
+    (proj / "compose" / "plain.yml").write_text(EDITED_COMPOSE)
+    return proj
+
+
+def test_push_allows_local_edit_when_server_untouched(tmp_path):
+    """pull → edit locally → push must work without --force."""
+    ws_path = _setup_workspace(tmp_path)          # state: server == LOCAL_COMPOSE
+    proj = _edit_local_compose(tmp_path)
+
+    with patch("deploylane.commands.deploy.remote_file_exists", return_value=True), \
+         patch("deploylane.commands.deploy.read_remote_file", return_value=LOCAL_COMPOSE), \
+         patch("deploylane.commands.deploy.copy_file") as mock_copy:
+
+        ok, err, changes = _push_project(ws_path, "myapp", "prod", yes=True, force=False)
+
+    assert ok, err
+    assert changes["compose"] == "pushed"
+    assert mock_copy.call_count == 1
+
+    state = read_state(proj, "prod")
+    assert state["files"]["docker-compose.yml"] == sha256_text(EDITED_COMPOSE)
+    assert [r.id for r in list_revisions(proj)] == [state["revision"]]
+    assert state["revision"].startswith(changes["revision"])
+
+
+def test_push_conflict_writes_nothing(tmp_path):
+    """Server drifted: nothing is copied, no state change, no revision."""
+    ws_path = _setup_workspace(tmp_path)
+    proj = _edit_local_compose(tmp_path)
+    state_before = read_state(proj, "prod")
+
+    with patch("deploylane.commands.deploy.remote_file_exists", return_value=False), \
+         patch("deploylane.commands.deploy.read_remote_file", return_value=REMOTE_COMPOSE_DIFF), \
+         patch("deploylane.commands.deploy.copy_file") as mock_copy:
+
+        ok, err, _ = _push_project(ws_path, "myapp", "prod", yes=True, force=False)
+
+    assert not ok
+    assert "docker-compose.yml" in err
+    mock_copy.assert_not_called()                 # not even .env
+    assert read_state(proj, "prod") == state_before
+    assert list_revisions(proj) == []
+
+
+def test_push_unchanged_file_is_not_copied(tmp_path):
+    ws_path = _setup_workspace(tmp_path)
+
+    with patch("deploylane.commands.deploy.remote_file_exists", return_value=True), \
+         patch("deploylane.commands.deploy.read_remote_file", return_value=LOCAL_COMPOSE), \
+         patch("deploylane.commands.deploy.copy_file") as mock_copy:
+
+        ok, _, changes = _push_project(ws_path, "myapp", "prod", yes=True)
+
+    assert ok
+    assert changes["compose"] == "unchanged"
+    mock_copy.assert_not_called()
+
+
+def test_push_copy_failure_is_an_error_and_keeps_state(tmp_path):
+    ws_path = _setup_workspace(tmp_path)
+    proj = _edit_local_compose(tmp_path)
+    state_before = read_state(proj, "prod")
+
+    with patch("deploylane.commands.deploy.remote_file_exists", return_value=True), \
+         patch("deploylane.commands.deploy.read_remote_file", return_value=LOCAL_COMPOSE), \
+         patch("deploylane.commands.deploy.copy_file", side_effect=RemoteError("disk full")):
+
+        ok, err, changes = _push_project(ws_path, "myapp", "prod", yes=True)
+
+    assert not ok
+    assert "disk full" in err
+    assert changes["compose"] == "failed"
+    assert read_state(proj, "prod") == state_before
+    assert list_revisions(proj) == []
+
+
+def test_dry_run_records_nothing(tmp_path):
+    ws_path = _setup_workspace(tmp_path)
+    proj = _edit_local_compose(tmp_path)
+    state_before = read_state(proj, "prod")
+
+    with patch("deploylane.commands.deploy.remote_file_exists", return_value=True), \
+         patch("deploylane.commands.deploy.read_remote_file", return_value=LOCAL_COMPOSE), \
+         patch("deploylane.commands.deploy.copy_file"):
+
+        ok, _, _ = _push_project(ws_path, "myapp", "prod", yes=False)
+
+    assert ok
+    assert read_state(proj, "prod") == state_before
+    assert list_revisions(proj) == []

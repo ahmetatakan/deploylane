@@ -13,7 +13,9 @@ from ..remote import copy_file, RemoteError, ssh_run_interactive, read_remote_fi
 from ..workspace import load_workspace, project_deploy_yml
 from ._utils import _err
 from .workspace._utils import _resolve_ws
-from ..deploystate import read_state, write_state, local_file_hashes, changed_since_state
+from ..deploystate import read_state, write_state
+from ..bundle import BundleFile, build_bundle, classify, sha256_text, CONFLICT, UNCHANGED, UPDATE
+from ..revisions import RevisionError, get_revision, list_revisions, restore_revision, save_revision
 
 deploy_app = typer.Typer(no_args_is_help=True, help="Deploy workspace projects.")
 
@@ -201,6 +203,20 @@ def _diff_project(ws_path: Path, name: str, target: str) -> bool:
     return any_diff
 
 
+def _changes_key(bundle_file: BundleFile) -> str:
+    """Stable key for the history log: 'compose' or 'deploy_sh'."""
+    return "compose" if bundle_file.source.startswith("compose/") else "deploy_sh"
+
+
+def _remote_hash(dest: str, remote_path: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return (content, sha256) of a remote file, or (None, None) if absent."""
+    try:
+        content = read_remote_file(dest, remote_path)
+    except RemoteError:
+        return None, None
+    return content, sha256_text(content)
+
+
 def _push_project(
     ws_path: Path,
     name: str,
@@ -208,7 +224,16 @@ def _push_project(
     yes: bool,
     force: bool = False,
 ) -> Tuple[bool, str, Dict]:
-    """Push .env + compose + deploy.sh to server. Returns (ok, error, changes)."""
+    """Push .env + compose + deploy.sh to server. Returns (ok, error, changes).
+
+    The push is planned completely before anything is written:
+
+      1. Build the bundle (pure function of local files) → revision id.
+      2. Classify every file three ways: local vs server vs last synced state.
+      3. Any conflict aborts the push with nothing written.
+      4. Write files; any failure is an error and leaves the state untouched.
+      5. Record the revision and the new server state.
+    """
     ws_dir = ws_path.parent
     changes: Dict[str, str] = {}
 
@@ -220,7 +245,7 @@ def _push_project(
 
         deploy_yml = project_deploy_yml(project, ws_dir)
         if not deploy_yml.exists():
-            return False, f"deploy.yml not found: {deploy_yml}\nRun: dlane scaffold {name}", changes
+            return False, f"deploy.yml not found: {deploy_yml}\nRun: dlane sync {name}", changes
 
         try:
             spec = load_deployspec(deploy_yml)
@@ -231,61 +256,54 @@ def _push_project(
             return False, f"Unknown target '{target}'. Available: {', '.join(sorted(spec.targets.keys()))}", changes
 
         t = spec.targets[target]
-
-        if not t.host:
-            return False, (
-                f"deploy.yml target '{target}': 'host' is empty.\n"
-                f"  Edit: {deploy_yml}\n"
-                f"  Set the server IP or hostname under targets.{target}.host"
-            ), changes
-        if not t.user:
-            return False, (
-                f"deploy.yml target '{target}': 'user' is empty.\n"
-                f"  Edit: {deploy_yml}"
-            ), changes
-        if not t.deploy_dir:
-            return False, (
-                f"deploy.yml target '{target}': 'deploy_dir' is empty.\n"
-                f"  Edit: {deploy_yml}"
-            ), changes
-
-        strategy = (getattr(t, "strategy", "plain") or "plain").strip()
-        compose_file = t.compose_file
-        deploy_script = t.deploy_script
+        strategy = (t.strategy or "plain").strip() or "plain"
         dest = f"{t.user}@{t.host}"
         remote_dir = t.deploy_dir
         base = ws_dir / project.path / ".deploylane"
 
         typer.echo(f"  {'(dry run) ' if not yes else ''}{dest}:{remote_dir}")
 
-        # ── Pull-before-push state check ──────────────────────────────────────
-        if yes and not force:
-            _probe = _fetch_remote_compose(dest, remote_dir, compose_file)
-            if _probe is not None:  # server has files → require pull state
-                state = read_state(base, target)
-                if state is None:
-                    return False, (
-                        f"No pull record for target '{target}'.\n"
-                        f"  Server has existing files — pull first:\n"
-                        f"  → dlane deploy pull {name}\n"
-                        f"  To bypass: dlane deploy push {name} --force"
-                    ), changes
-
-                current_hashes = local_file_hashes(base, strategy, compose_file, deploy_script)
-                changed = changed_since_state(state, current_hashes)
-                if changed:
-                    typer.secho("  ⚠  Changed since last pull:", fg=typer.colors.YELLOW)
-                    for f in changed:
-                        typer.secho(f"     - {f}", fg=typer.colors.YELLOW)
-                    typer.echo("")
-
-        # .env
         env_src = base / "env" / f"{target}.env"
         local_env = base / "env" / f"{target}.local.env"
         if not env_src.exists():
-            return False, f".env template not found: {env_src}\nRun: dlane scaffold {name}", changes
+            return False, f".env template not found: {env_src}\nRun: dlane sync {name}", changes
+
+        # ── 1. Bundle ─────────────────────────────────────────────────────────
+        bundle = build_bundle(base, t)
+        revision = bundle.revision
+        changes["revision"] = revision[:12]
+        typer.echo(f"  revision {revision[:12]}")
+
+        # ── 2. Plan: three-way classification, nothing is written yet ─────────
+        state = read_state(base, target) or {}
+        base_hashes: Dict[str, str] = state.get("files") or {}
+        plan: List[Tuple[BundleFile, str]] = []
+        conflicts: List[BundleFile] = []
+
+        for f in bundle.files:
+            if force:
+                plan.append((f, UPDATE))
+                continue
+            remote_content, remote_sha = _remote_hash(dest, f"{remote_dir}/{f.name}")
+            action = classify(f.sha256, remote_sha, base_hashes.get(f.name))
+            plan.append((f, action))
+            if action == CONFLICT:
+                conflicts.append(f)
+                typer.secho(f"  ✗ {f.name}: server changed since the last sync", fg=typer.colors.RED)
+                _print_diff(_compose_diff(remote_content or "", f.text, f.name))
+
+        # ── 3. Conflicts abort before any write ───────────────────────────────
+        if conflicts:
+            names = ", ".join(f.name for f in conflicts)
+            return False, (
+                f"Server has changes that are not in your last sync: {names}\n"
+                f"  → dlane deploy pull {name}   (take the server version)\n"
+                f"  → dlane deploy push {name} --force   (overwrite the server)"
+            ), changes
+
+        # ── 4. Apply ──────────────────────────────────────────────────────────
         if remote_file_exists(dest, f"{remote_dir}/.env"):
-            typer.secho(f"  .env already exists on server — skipped (pull to inspect)", fg=typer.colors.YELLOW)
+            typer.secho("  .env already exists on server — skipped (pull to inspect)", fg=typer.colors.YELLOW)
             changes["env"] = "skipped"
         else:
             tmp_env = None
@@ -299,90 +317,39 @@ def _push_project(
                     typer.echo(f"  .deploylane/env/{target}.env → {remote_dir}/.env")
                 copy_file(push_src, dest, f"{remote_dir}/.env", dry_run=(not yes))
                 changes["env"] = "pushed"
-            except (RemoteError, Exception) as e:
+            except Exception as e:
                 return False, f"Push .env failed: {e}", changes
             finally:
                 if tmp_env and tmp_env.exists():
                     tmp_env.unlink()
 
-        # deploy script
-        script_src = base / "scripts" / "deploy.sh"
-        if script_src.exists():
-            if not force:
-                try:
-                    remote_sh = read_remote_file(dest, f"{remote_dir}/{deploy_script}")
-                    local_sh = script_src.read_text(encoding="utf-8")
-                    if remote_sh.strip() != local_sh.strip():
-                        import difflib
-                        diff = list(difflib.unified_diff(
-                            remote_sh.splitlines(keepends=True),
-                            local_sh.splitlines(keepends=True),
-                            fromfile=f"server:{deploy_script}",
-                            tofile=f"local:{deploy_script}",
-                        ))
-                        typer.secho(f"  ⚠ Server {deploy_script} differs from local:", fg=typer.colors.YELLOW)
-                        for line in diff:
-                            if line.startswith("+"):
-                                typer.secho(line, fg=typer.colors.GREEN, nl=False)
-                            elif line.startswith("-"):
-                                typer.secho(line, fg=typer.colors.RED, nl=False)
-                            else:
-                                typer.echo(line, nl=False)
-                        return False, f"Server {deploy_script} has changes. Run 'dlane deploy pull' first, or use --force to override.", changes
-                    changes["deploy_sh"] = "unchanged"
-                except RemoteError:
-                    pass  # not on server yet, first push
+        for f, action in plan:
+            key = _changes_key(f)
+            if action == UNCHANGED:
+                typer.secho(f"  {f.name}: unchanged", fg=typer.colors.GREEN)
+                changes[key] = "unchanged"
+                continue
             try:
-                copy_file(script_src, dest, f"{remote_dir}/{deploy_script}", dry_run=(not yes))
-                typer.echo(f"  deploy.sh → {remote_dir}/{deploy_script}")
-                changes["deploy_sh"] = changes.get("deploy_sh") or "pushed"
+                copy_file(base / f.source, dest, f"{remote_dir}/{f.name}", dry_run=(not yes))
             except Exception as e:
-                typer.secho(f"  Warning: could not push {deploy_script}: {e}", fg=typer.colors.YELLOW)
-                changes["deploy_sh"] = "failed"
-
-        # compose file
-        compose_src = base / "compose" / f"{strategy}.yml"
-        if not compose_src.exists():
-            compose_src = base / "compose" / "plain.yml"
-        if compose_src.exists():
-            if not force:
-                remote_compose = _fetch_remote_compose(dest, remote_dir, compose_file)
-                if remote_compose is not None:
-                    local_compose = compose_src.read_text(encoding="utf-8")
-                    if remote_compose.strip() != local_compose.strip():
-                        diff = _compose_diff(remote_compose, local_compose, compose_file)
-                        typer.secho(f"  ⚠ Server {compose_file} differs from local:", fg=typer.colors.YELLOW)
-                        for line in diff:
-                            if line.startswith("+"):
-                                typer.secho(line, fg=typer.colors.GREEN, nl=False)
-                            elif line.startswith("-"):
-                                typer.secho(line, fg=typer.colors.RED, nl=False)
-                            else:
-                                typer.echo(line, nl=False)
-                        return False, f"Server has uncommitted changes. Run 'dlane deploy pull' first, or use --force to override.", changes
-                    changes["compose"] = "unchanged"
-                else:
-                    changes["compose"] = "pushed"
-            try:
-                copy_file(compose_src, dest, f"{remote_dir}/{compose_file}", dry_run=(not yes))
-                typer.echo(f"  .deploylane/compose/{strategy}.yml → {remote_dir}/{compose_file}")
-                changes["compose"] = changes.get("compose") or "pushed"
-            except Exception as e:
-                typer.secho(f"  Warning: could not push {compose_file}: {e}", fg=typer.colors.YELLOW)
-                changes["compose"] = "failed"
+                changes[key] = "failed"
+                return False, f"Push {f.name} failed: {e}", changes
+            typer.echo(f"  .deploylane/{f.source} → {remote_dir}/{f.name}  ({action})")
+            changes[key] = "pushed"
 
     except Exception as e:
         return False, str(e), changes
 
-    # Update state to reflect what's now on server
+    # ── 5. Record revision + server state (real pushes only) ──────────────────
     if yes:
-        current_hashes = local_file_hashes(base, strategy, compose_file, deploy_script)
+        save_revision(base, bundle)
         write_state(
-            base, target, t.host, current_hashes,
+            base, target, t.host, bundle.hashes(),
             strategy=strategy,
-            compose_file=compose_file,
-            deploy_script=deploy_script,
+            compose_file=t.compose_file,
+            deploy_script=t.deploy_script,
             direction="push",
+            revision=revision,
         )
 
     return True, "", changes
@@ -582,7 +549,7 @@ def _pull_target(
             (f"00-{app_name}-upstream.conf",    "/etc/nginx/sites-available"),
         ]
         for fname, nginx_dir in nginx_pulls:
-            _pull_file(dest, f"{nginx_dir}/{fname}", base / "nginx" / fname, f"nginx/{fname}")
+            _pull_file(dest, f"{nginx_dir}/{fname}", base / "nginx" / fname, f"nginx/{fname}", yes=yes)
 
         # sudoers requires root to read — cannot pull via SSH as deploy user
 
@@ -598,7 +565,12 @@ def _pull_target(
                 if k in _ENV_STATE_KEYS or k.startswith(tag_prefix):
                     server_env[k] = v.strip()
 
-    hashes = local_file_hashes(base, strategy, actual_compose, deploy_script)
+    # Record what is on the server right now (not the local files): this is the
+    # base that the next push compares the server against.
+    hashes: Dict[str, Optional[str]] = {
+        fname: _remote_hash(dest, f"{remote_dir}/{fname}")[1]
+        for fname in (actual_compose, deploy_script)
+    }
     write_state(
         base, t_name, host, hashes,
         strategy=strategy,
@@ -755,14 +727,20 @@ def deploy_push(
         if yes:  # only log actual pushes, not dry-runs
             ws = load_workspace(ws_path)
             proj = next((p for p in ws.projects if p.name == project_name), None)
+            t = None
+            if proj:
+                try:
+                    t = load_deployspec(project_deploy_yml(proj, ws_path.parent)).targets.get(resolved_target)
+                except Exception:
+                    t = None
             entry = make_entry(
                 project=project_name,
                 gitlab_project=proj.gitlab_project if proj else "",
                 target=resolved_target,
                 image_tag="",
-                strategy="",
-                host="",
-                deploy_dir="",
+                strategy=t.strategy if t else "",
+                host=t.host if t else "",
+                deploy_dir=t.deploy_dir if t else "",
                 status="ok" if ok else "failed",
                 error=err,
             )
@@ -1000,6 +978,96 @@ def deploy_status(
             typer.echo(f"    {status_icon}  {tag}")
 
         typer.echo("")
+
+
+def _project_base(name: str, ws_path: Path) -> Path:
+    project = _load_project(name, ws_path)
+    return ws_path.parent / project.path / ".deploylane"
+
+
+@deploy_app.command("revisions")
+def deploy_revisions(
+    ctx: typer.Context,
+    name: Optional[str] = typer.Argument(None, help="Project alias"),
+    limit: int = typer.Option(20, "--limit", help="Number of revisions to show"),
+    file: Optional[Path] = typer.Option(None, "--file", help="workspace.yml path"),
+) -> None:
+    """List pushed revisions (content-addressed) and where each one is live."""
+    if not name:
+        typer.echo(ctx.get_help())
+        raise typer.Exit(0)
+
+    ws_path = _resolve_ws(file)
+    base = _project_base(name, ws_path)
+    revisions = list_revisions(base)
+    if not revisions:
+        typer.echo("No revisions yet. A revision is recorded on every 'dlane deploy push --yes'.")
+        return
+
+    # Which targets currently run which revision, according to the last push
+    live: Dict[str, List[str]] = {}
+    state_dir = base / ".state"
+    if state_dir.exists():
+        for sf in sorted(state_dir.glob("*.json")):
+            st = read_state(base, sf.stem) or {}
+            if st.get("revision"):
+                live.setdefault(str(st["revision"]), []).append(sf.stem)
+
+    typer.echo("")
+    typer.secho(f"  {'REVISION':<12}  {'CREATED':<20}  {'LIVE ON':<16}  FILES", bold=True)
+    for r in reversed(revisions[-limit:]):
+        targets = ", ".join(live.get(r.id, [])) or "—"
+        files = ", ".join(f"{f.name}@{f.sha256[:8]}" for f in r.bundle.files)
+        typer.echo(f"  {r.id[:12]:<12}  {r.created_at:<20}  {targets:<16}  {files}")
+    typer.echo("")
+
+
+@deploy_app.command("checkout")
+def deploy_checkout(
+    ctx: typer.Context,
+    name: Optional[str] = typer.Argument(None, help="Project alias"),
+    revision: Optional[str] = typer.Argument(None, help="Revision id or unique prefix"),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Overwrite local files without prompting"),
+    file: Optional[Path] = typer.Option(None, "--file", help="workspace.yml path"),
+) -> None:
+    """Restore local compose + deploy.sh from a revision. Push afterwards to roll back a server."""
+    if not name or not revision:
+        typer.echo(ctx.get_help())
+        raise typer.Exit(0)
+
+    ws_path = _resolve_ws(file)
+    base = _project_base(name, ws_path)
+    try:
+        rev = get_revision(base, revision)
+    except RevisionError as e:
+        _err(str(e))
+
+    differing = [
+        f for f in rev.bundle.files
+        if not (base / f.source).exists() or (base / f.source).read_bytes() != f.content
+    ]
+    if not differing:
+        typer.secho(f"[{name}] Local files already match revision {rev.id[:12]}.", fg=typer.colors.GREEN)
+        return
+
+    typer.secho(f"[{name}] Checkout revision {rev.id[:12]}  ({rev.created_at})", fg=typer.colors.CYAN, bold=True)
+    for f in differing:
+        local_path = base / f.source
+        local_text = local_path.read_text(encoding="utf-8") if local_path.exists() else ""
+        _print_diff(_compose_diff(local_text, f.text, f.source))
+    typer.echo("")
+
+    if not yes and not typer.confirm(f"  Overwrite {len(differing)} local file(s)?", default=False):
+        typer.secho("  Aborted.", fg=typer.colors.YELLOW)
+        raise typer.Exit(0)
+
+    try:
+        written = restore_revision(base, rev)
+    except RevisionError as e:
+        _err(str(e))
+    for path in written:
+        typer.secho(f"  ✓  .deploylane/{path}", fg=typer.colors.GREEN)
+    typer.echo(f"  Next: dlane deploy push {name} --yes")
 
 
 @deploy_app.command("history")

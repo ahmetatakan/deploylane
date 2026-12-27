@@ -230,12 +230,28 @@ Local env is merged on top of the base env before pushing. Use this for machine-
 
 ## Deploy safety
 
-`deploy push` protects against accidental overwrites:
+`deploy push` plans the whole push before it writes anything. Every file is compared three ways — local, server, and what the server had at the last pull or push:
 
-- **compose** — checks server version before pushing. If server differs from local, push is blocked: `run 'dlane deploy pull' first`
-- **deploy.sh** — same pull-first check: blocked if server version differs from local
+| Server file is… | Result |
+|---|---|
+| absent | created |
+| identical to local | left alone |
+| unchanged since the last sync | updated with your local edit |
+| changed by someone else since the last sync | **conflict** — the push aborts, nothing is written |
+
 - **.env** — never overwritten if it already exists on the server (contains runtime state like `ACTIVE_COLOR`)
-- **`--force`** — bypasses compose and deploy.sh checks when you know what you're doing
+- **`--force`** — skips the comparison and overwrites the server
+- A failed copy is an error: the push stops and the recorded state stays untouched
+
+### Revisions
+
+Each push is a **revision**: the sha256 of a canonical manifest of the files sent to the server. The same files always give the same revision id, on any machine. Revisions are stored immutably under `.deploylane/revisions/` and verified against their hashes when read.
+
+```bash
+dlane deploy revisions gateway            # list revisions and which target runs which
+dlane deploy checkout gateway 3f3264b3    # restore local files from a revision
+dlane deploy push gateway --yes           # ...and roll the server back to it
+```
 
 ```bash
 dlane deploy pull gateway                # fetch compose + deploy.sh + env + nginx from all targets
@@ -303,7 +319,6 @@ Add to your `.gitignore`:
 | `dlane login` | Store credentials locally and verify against the API |
 | `dlane logout` | Remove stored credentials |
 | `dlane whoami` | Show current user for the active profile |
-| `dlane status` | Show active profile and login status |
 | `dlane profile list` | List stored profiles |
 | `dlane profile use <name>` | Switch active profile |
 
@@ -315,7 +330,9 @@ Add to your `.gitignore`:
 | `dlane update <name>` | Update service fields |
 | `dlane remove <name>` | Remove a service |
 | `dlane list` | List services with status |
-| `dlane scaffold <name>` | Generate / refresh deployment files |
+| `dlane sync <name>` | Generate / refresh deployment files (`scaffold` is a deprecated alias) |
+| `dlane check <name>` | Validate deploy.yml, compose, env, vars and CI; `--remote` also checks servers |
+| `dlane restore <name>` | Rebuild the local workspace from GitLab and the servers |
 
 ### Variables
 | Command | Description |
@@ -330,8 +347,10 @@ Add to your `.gitignore`:
 | Command | Description |
 |---|---|
 | `dlane deploy diff <name>` | Show what would change on the server without pushing |
-| `dlane deploy pull <name>` | Fetch compose, deploy.sh, env, nginx from server (all targets) |
-| `dlane deploy push <name>` | Push compose + `deploy.sh` to server (pull-first protected, never overwrites `.env`) |
+| `dlane deploy pull <name>` | Fetch compose, env, nginx from server (all targets) and record the server state |
+| `dlane deploy push <name>` | Push compose + `deploy.sh` to server (three-way checked, never overwrites `.env`) |
+| `dlane deploy revisions <name>` | List pushed revisions and where each one is live |
+| `dlane deploy checkout <name> <rev>` | Restore local compose + `deploy.sh` from a revision |
 | `dlane deploy install <name>` | One-time server setup (nginx + sudoers + install.sh) |
 | `dlane deploy status <name>` | Show running containers and active color per target |
 | `dlane deploy history <name>` | Show deployment history |

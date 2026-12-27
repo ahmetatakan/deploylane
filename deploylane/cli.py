@@ -18,6 +18,8 @@ from .commands.projects import project_app
 from .commands.vars import vars_app
 from .commands.deploy import deploy_app
 from .commands.ci import ci_app
+from .commands.check import check
+from .commands.restore import restore
 from .commands.workspace import (
     workspace_init,
     workspace_add,
@@ -51,6 +53,8 @@ app.command("scaffold", rich_help_panel="Workspace", hidden=True)(workspace_sync
 app.add_typer(vars_app,   name="vars",   rich_help_panel="Operations")
 app.add_typer(deploy_app, name="deploy", rich_help_panel="Operations")
 app.add_typer(ci_app,     name="ci",     rich_help_panel="Operations")
+app.command("check",   rich_help_panel="Operations")(check)
+app.command("restore", rich_help_panel="Operations")(restore)
 
 # ─── Tools ────────────────────────────────────────────────────────────────────
 

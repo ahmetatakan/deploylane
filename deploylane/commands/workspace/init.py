@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Optional
@@ -453,8 +454,12 @@ def _render_env_template(strategy: str, ctx: dict) -> str:
         f"APP_NAME={app_name}",
         f"DEPLOY_STRATEGY={strategy}",
         f"REGISTRY_HOST={registry_host}",
-        "",
     ]
+    # deploy.sh reads this to find the compose file; only needed when renamed
+    compose_file = ctx.get("compose_file") or "docker-compose.yml"
+    if compose_file != "docker-compose.yml":
+        lines.append(f"DLANE_COMPOSE_FILE={compose_file}")
+    lines.append("")
 
     if strategy == "bluegreen":
         lines += [
@@ -520,6 +525,8 @@ def _scaffold_infra(name: str, project_path: Path, ws_path: Path) -> None:
     tag_key = app_name.upper().replace("-", "_") + "_TAG"
     ctx = {
         "app_name":      app_name,
+        # sudoers alias names: uppercase letters, digits and underscore only
+        "app_alias":     re.sub(r"[^A-Z0-9_]", "_", app_name.upper()),
         "registry_host": registry_host,
         "gitlab_project": project.gitlab_project,
         "tag_key":       tag_key,
@@ -577,6 +584,7 @@ def _scaffold_infra(name: str, project_path: Path, ws_path: Path) -> None:
         t_ctx["port_blue"]  = str(ports.get("blue",  8080) if isinstance(ports, dict) else 8080)
         t_ctx["port_green"] = str(ports.get("green", 8081) if isinstance(ports, dict) else 8081)
         t_ctx["plain_port"] = str(ports.get("plain", ports.get("blue", 8080)) if isinstance(ports, dict) else 8080)
+        t_ctx["compose_file"] = str(t_data.get("compose_file") or "docker-compose.yml").strip()
         env_file = env_dir / f"{t_name}.env"
         if not env_file.exists():
             env_file.write_text(_render_env_template(t_strategy, t_ctx), encoding="utf-8")
