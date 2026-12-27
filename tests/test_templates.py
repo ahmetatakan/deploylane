@@ -64,6 +64,12 @@ def test_sudoers_aliases_are_unique_per_app():
     assert "{{" not in _sudoers("gw")
 
 
+def test_sudoers_uses_only_portable_syntax():
+    # `Defaults ... !requiretty` is rejected as an unknown setting by newer
+    # visudo implementations, and it is already the default everywhere else.
+    assert "Defaults" not in _sudoers("gw")
+
+
 @pytest.mark.skipif(shutil.which("visudo") is None, reason="needs visudo")
 def test_two_apps_on_one_server_parse_together(tmp_path):
     f = tmp_path / "sudoers"

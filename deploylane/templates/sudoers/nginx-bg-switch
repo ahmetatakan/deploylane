@@ -1,5 +1,3 @@
-Defaults:{{deploy_user}} !requiretty
-
 Cmnd_Alias NGINX_TEST_{{app_alias}}         = /usr/sbin/nginx -t
 Cmnd_Alias NGINX_RELOAD_{{app_alias}}       = /usr/bin/systemctl reload nginx
 Cmnd_Alias NGINX_LINK_BLUE_{{app_alias}}    = /usr/bin/ln -sf /etc/nginx/snippets/{{app_name}}-upstream-blue.conf /etc/nginx/snippets/{{app_name}}-upstream.conf
