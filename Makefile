@@ -1,5 +1,5 @@
 # =====================================
-# ⚙️  OPM - Odoo Plugin Manager (CLI)
+# ⚙️  DeployLane - dlane CLI
 # =====================================
 
 # ----------------------
@@ -14,6 +14,8 @@ endif
 PYTHON := python3
 PACKAGE := deploylane
 DIST_DIR := dist
+# The package repeats its version here; bump keeps both in step
+VERSION_FILE := deploylane/__init__.py
 
 # PyPI settings
 PYPI_REPO := https://upload.pypi.org/legacy/
@@ -27,7 +29,7 @@ VERSION := $(shell sed -n 's/^version = "\([^"]*\)".*/\1/p' pyproject.toml | hea
 # ----------------------
 help:
 	@echo ""
-	@echo "🧩 OPM Build Commands:"
+	@echo "🧩 DeployLane Build Commands:"
 	@echo "  make build        → Build wheel and sdist"
 	@echo "  make clean        → Remove temporary build files"
 	@echo "  make version      → Show current version"
@@ -46,19 +48,24 @@ clean:
 	@echo "✅ Clean complete."
 
 # ----------------------
-# 🔢 Bump version (auto-increment patch)
+# 🔢 Bump version (auto-increment patch, in pyproject.toml and __init__.py)
 # ----------------------
 bump:
 	@echo "🔢 Bumping patch version..."
 	@old=$$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' pyproject.toml | head -n1); \
 	if [ -z "$$old" ]; then echo "❌ Version not found in pyproject.toml"; exit 1; fi; \
 	new=$$(python3 -c "parts='$$old'.split('.'); parts[-1]=str(int(parts[-1])+1); print('.'.join(parts))"); \
+	if ! grep -q "^__version__ = \"$$old\"" $(VERSION_FILE); then \
+		echo "❌ $(VERSION_FILE) does not say $$old: fix it by hand before bumping"; exit 1; \
+	fi; \
 	if [ "$$(uname)" = "Darwin" ]; then \
 		sed -i '' -E "s/^([[:space:]]*version[[:space:]]*=[[:space:]]*)\"$$old\"/\1\"$$new\"/" pyproject.toml; \
+		sed -i '' -E "s/^(__version__ = )\"$$old\"/\1\"$$new\"/" $(VERSION_FILE); \
 	else \
 		sed -i -E "s/^([[:space:]]*version[[:space:]]*=[[:space:]]*)\"$$old\"/\1\"$$new\"/" pyproject.toml; \
+		sed -i -E "s/^(__version__ = )\"$$old\"/\1\"$$new\"/" $(VERSION_FILE); \
 	fi; \
-	echo "✅ New version: $$new"
+	echo "✅ New version: $$new (pyproject.toml and $(VERSION_FILE))"
 
 # ----------------------
 # 🏗️ Build (create wheel and sdist)
